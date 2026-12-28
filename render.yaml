@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: clipforge-ingest
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: main
+    healthCheckPath: /healthz
+    autoDeploy: true
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: VIDEO_INGEST_TOKEN
+        sync: false
+      - key: MAX_VIDEO_MB
+        value: "250"
