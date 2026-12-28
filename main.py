@@ -319,8 +319,8 @@ def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], O
     proxy = os.environ.get("YTDLP_PROXY", "").strip() or None
     client_profiles = [
         None,
-        {"youtube": {"player_client": ["android", "web"]}},
-        {"youtube": {"player_client": ["ios", "tv_embedded"]}},
+        {"youtube": {"player_client": ["tv_downgraded", "web"]}},
+        {"youtube": {"player_client": ["mweb", "android"]}},
     ]
 
     last_err = ""
@@ -339,6 +339,8 @@ def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], O
                 "max_filesize": limit,
                 "socket_timeout": 30,
                 "retries": 2,
+                "js_runtimes": {"deno": {"path": "/usr/local/bin/deno"}},
+                "remote_components": ["ejs:github"],
             }
             if cookie_path:
                 ydl_opts["cookiefile"] = cookie_path
