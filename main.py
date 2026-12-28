@@ -310,17 +310,26 @@ def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], O
     cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
     if cookies_b64:
         try:
+            raw_cookies = base64.b64decode(cookies_b64)
+            if raw_cookies.startswith((b"\xff\xfe", b"\xfe\xff")):
+                raw_cookies = raw_cookies.decode("utf-16").encode("utf-8")
             cookie_path = os.path.join(tmpdir, "cookies.txt")
             with open(cookie_path, "wb") as cf:
-                cf.write(base64.b64decode(cookies_b64))
-        except Exception:
+                cf.write(raw_cookies)
+            log.info("Loaded YTDLP_COOKIES_B64 (%d bytes)", len(raw_cookies))
+        except Exception as exc:
+            log.warning("Failed to decode YTDLP_COOKIES_B64: %s", exc)
             cookie_path = None
 
     proxy = os.environ.get("YTDLP_PROXY", "").strip() or None
+    # (extractor_args, use_cookies)
+    # web_embedded senza cookie bypassa i blocchi datacenter/SABR su video pubblici via HLS;
+    # seguono profili con cookie per video con limiti di età o accesso richiesto.
     client_profiles = [
-        None,
-        {"youtube": {"player_client": ["tv_downgraded", "web"]}},
-        {"youtube": {"player_client": ["mweb", "android"]}},
+        ({"youtube": {"player_client": ["web_embedded"]}}, False),
+        ({"youtube": {"player_client": ["web_embedded"]}}, True),
+        ({"youtube": {"player_client": ["web", "mweb"]}}, True),
+        (None, True),
     ]
 
     last_err = ""
@@ -328,21 +337,24 @@ def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], O
     out_template = os.path.join(tmpdir, "video.%(ext)s")
 
     try:
-        for extractor_args in client_profiles:
+        for extractor_args, use_cookies in client_profiles:
+            if use_cookies and not cookie_path:
+                continue
             ydl_opts = {
                 "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[height<=1080]/best",
                 "merge_output_format": "mp4",
                 "outtmpl": out_template,
                 "noplaylist": True,
-                "quiet": True,
-                "no_warnings": True,
+                "quiet": False,
+                "no_warnings": False,
                 "max_filesize": limit,
                 "socket_timeout": 30,
+                "source_address": "0.0.0.0",
                 "retries": 2,
                 "js_runtimes": {"deno": {"path": "/usr/local/bin/deno"}},
-                "remote_components": ["ejs:github"],
+                "remote_components": {"ejs:github"},
             }
-            if cookie_path:
+            if use_cookies and cookie_path:
                 ydl_opts["cookiefile"] = cookie_path
             if proxy:
                 ydl_opts["proxy"] = proxy
@@ -367,7 +379,7 @@ def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], O
                 raise
             except Exception as exc:
                 last_err = str(exc)
-                log.warning("yt-dlp attempt failed (%s): %s", extractor_args, last_err[:200])
+                log.warning("yt-dlp attempt failed (profile=%s cookies=%s): %s", extractor_args, use_cookies, last_err[:240])
                 continue
 
         if info is None:
