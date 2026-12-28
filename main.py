@@ -8,15 +8,14 @@ Contratto:
             oppure, con ?response=json o Accept: application/json,
             {"downloadUrl": "...", "title": "...", "durationSec": ...}
 
-Sono supportati solo URL diretti MP4/MOV/WebM, link condivisi pubblici di
-Google Drive e Dropbox, oltre a eventuali resolver autorizzati registrati in
-resolvers.py. I link YouTube vengono rifiutati: il servizio non aggira i
-controlli di accesso di alcuna piattaforma.
+Supporta URL diretti MP4/MOV/WebM, link condivisi Google Drive e Dropbox,
+e link YouTube tramite yt-dlp (protetti da VIDEO_INGEST_TOKEN e conferma diritti).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -28,10 +27,12 @@ import shutil
 import socket
 import tempfile
 import time
+import uuid
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
+import yt_dlp
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ValidationError
@@ -42,12 +43,15 @@ from resolvers import ResolvedSource, find_resolver, is_youtube
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("clipforge-ingest")
 
-app = FastAPI(title="ClipForge Ingest", version="1.0.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="ClipForge Ingest", version="1.1.0", docs_url=None, redoc_url=None)
 
 MAX_REDIRECTS = 6
 ALLOWED_PORTS = {80, 443}
 DOWNLOAD_TIMEOUT_SEC = float(os.environ.get("DOWNLOAD_TIMEOUT_SEC", "240"))
-USER_AGENT = "ClipForgeIngest/1.0 (+https://github.com/jaki98/clipforge-ingest)"
+USER_AGENT = "ClipForgeIngest/1.1 (+https://github.com/jaki98/clipforge-ingest)"
+
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "clipforge-ingest-cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
 
 CONTENT_TYPES = {
     "mp4": "video/mp4",
@@ -62,6 +66,14 @@ def max_video_bytes() -> int:
     except ValueError:
         mb = 250.0
     return int(max(1.0, mb) * 1024 * 1024)
+
+
+def max_duration_sec() -> int:
+    try:
+        sec = int(float(os.environ.get("MAX_DURATION_SEC", "3600")))
+    except ValueError:
+        sec = 3600
+    return max(30, sec)
 
 
 def error(status: int, message: str, code: str) -> JSONResponse:
@@ -144,7 +156,6 @@ def _ip_is_public(ip: str) -> bool:
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.is_site_local:
         return False
-    # Carrier-grade NAT (100.64.0.0/10) e reti di documentazione non sono pubbliche.
     if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
         return False
     return addr.is_global
@@ -187,7 +198,6 @@ async def validate_public_url(url: str) -> None:
 
 
 def detect_container(head: bytes) -> Optional[str]:
-    """Riconosce MP4/MOV (box 'ftyp') o WebM (header EBML) dai magic bytes."""
     if len(head) >= 12 and head[4:8] == b"ftyp":
         brand = head[8:12]
         return "mov" if brand == b"qt  " else "mp4"
@@ -209,16 +219,12 @@ def filename_from_disposition(value: Optional[str]) -> Optional[str]:
         from urllib.parse import unquote
 
         name = unquote(name)
-    except Exception:  # pragma: no cover
+    except Exception:
         pass
     return os.path.basename(name) or None
 
 
 async def fetch_to_file(client: httpx.AsyncClient, url: str, dest: str) -> tuple[str, Optional[str], Optional[str]]:
-    """Scarica l'URL seguendo i redirect manualmente (ognuno ricontrollato contro SSRF).
-
-    Restituisce (url_finale, content_type, filename).
-    """
     limit = max_video_bytes()
     current = url
     for _ in range(MAX_REDIRECTS + 1):
@@ -276,6 +282,130 @@ def cleanup(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _prune_cache(max_age_sec: int = 1800) -> None:
+    now = time.time()
+    try:
+        for name in os.listdir(CACHE_DIR):
+            full = os.path.join(CACHE_DIR, name)
+            try:
+                if now - os.path.getmtime(full) > max_age_sec:
+                    os.remove(full)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Download YouTube / Media via yt-dlp
+# --------------------------------------------------------------------------- #
+
+
+def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], Optional[float]]:
+    tmpdir = tempfile.mkdtemp(prefix="clipforge-ytdlp-")
+    limit = max_video_bytes()
+    max_dur = max_duration_sec()
+
+    cookie_path: Optional[str] = None
+    cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if cookies_b64:
+        try:
+            cookie_path = os.path.join(tmpdir, "cookies.txt")
+            with open(cookie_path, "wb") as cf:
+                cf.write(base64.b64decode(cookies_b64))
+        except Exception:
+            cookie_path = None
+
+    proxy = os.environ.get("YTDLP_PROXY", "").strip() or None
+    client_profiles = [
+        None,
+        {"youtube": {"player_client": ["android", "web"]}},
+        {"youtube": {"player_client": ["ios", "tv_embedded"]}},
+    ]
+
+    last_err = ""
+    info = None
+    out_template = os.path.join(tmpdir, "video.%(ext)s")
+
+    try:
+        for extractor_args in client_profiles:
+            ydl_opts = {
+                "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[height<=1080]/best",
+                "merge_output_format": "mp4",
+                "outtmpl": out_template,
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "max_filesize": limit,
+                "socket_timeout": 30,
+                "retries": 2,
+            }
+            if cookie_path:
+                ydl_opts["cookiefile"] = cookie_path
+            if proxy:
+                ydl_opts["proxy"] = proxy
+            if extractor_args:
+                ydl_opts["extractor_args"] = extractor_args
+
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    meta = ydl.extract_info(url, download=False)
+                    if not meta:
+                        raise IngestError(422, "Impossibile leggere i metadati del video.", "ytdlp_metadata_error")
+                    dur = meta.get("duration")
+                    if dur and float(dur) > max_dur:
+                        raise IngestError(
+                            413,
+                            f"Il video dura più del limite consentito ({max_dur // 60} minuti).",
+                            "too_long",
+                        )
+                    info = ydl.extract_info(url, download=True)
+                break
+            except IngestError:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+                log.warning("yt-dlp attempt failed (%s): %s", extractor_args, last_err[:200])
+                continue
+
+        if info is None:
+            low = last_err.lower()
+            if "sign in to confirm" in low or "bot" in low or "429" in low or "too many requests" in low:
+                raise IngestError(
+                    429,
+                    "YouTube ha limitato temporaneamente l'IP del server Render. "
+                    "Aggiungi YTDLP_COOKIES_B64 o YTDLP_PROXY nelle Environment di Render per sbloccarlo.",
+                    "youtube_rate_limited",
+                )
+            if "private video" in low or "unavailable" in low:
+                raise IngestError(422, "Video privato o non disponibile su YouTube.", "video_unavailable")
+            raise IngestError(422, f"Impossibile scaricare il video dal link: {last_err[:180]}", "ytdlp_failed")
+
+        candidates = [
+            os.path.join(tmpdir, f)
+            for f in os.listdir(tmpdir)
+            if f.startswith("video.") and not f.endswith(".part")
+        ]
+        if not candidates:
+            raise IngestError(502, "Download completato ma file video non trovato.", "missing_output")
+        path = sorted(candidates, key=lambda p: os.path.getsize(p), reverse=True)[0]
+        if os.path.getsize(path) > limit:
+            raise IngestError(413, f"Il video supera la dimensione massima di {limit // (1024 * 1024)} MB.", "too_large")
+
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+        container = detect_container(head)
+        if container is None:
+            raise IngestError(415, "Il file scaricato non è in formato MP4, MOV o WebM valido.", "unsupported_media")
+
+        title = info.get("title") or f"video.{container}"
+        duration = float(info["duration"]) if info.get("duration") else None
+        return tmpdir, path, container, title, round(duration, 2) if duration else None
+    except Exception:
+        cleanup(tmpdir)
+        raise
+
+
 # --------------------------------------------------------------------------- #
 # Link firmati per la risposta JSON
 # --------------------------------------------------------------------------- #
@@ -285,14 +415,24 @@ def _sign(payload: str, token: str) -> str:
     return hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
 
 
-def make_signed_link(request: Request, source_url: str, token: str) -> str:
-    exp = int(time.time()) + 3600
-    sig = _sign(f"{exp}:{source_url}", token)
+def _base_url(request: Request) -> str:
     base = str(request.base_url).rstrip("/")
     forwarded_proto = request.headers.get("x-forwarded-proto")
     if forwarded_proto == "https" and base.startswith("http://"):
         base = "https://" + base[len("http://"):]
-    return f"{base}/files?{httpx.QueryParams({'u': source_url, 'exp': str(exp), 'sig': sig})}"
+    return base
+
+
+def make_signed_link(request: Request, source_url: str, token: str) -> str:
+    exp = int(time.time()) + 3600
+    sig = _sign(f"{exp}:{source_url}", token)
+    return f"{_base_url(request)}/files?{httpx.QueryParams({'u': source_url, 'exp': str(exp), 'sig': sig})}"
+
+
+def make_signed_cached_link(request: Request, file_id: str, container: str, token: str) -> str:
+    exp = int(time.time()) + 1800
+    sig = _sign(f"cache:{exp}:{file_id}.{container}", token)
+    return f"{_base_url(request)}/cached/{file_id}.{container}?{httpx.QueryParams({'exp': str(exp), 'sig': sig})}"
 
 
 # --------------------------------------------------------------------------- #
@@ -301,7 +441,6 @@ def make_signed_link(request: Request, source_url: str, token: str) -> str:
 
 
 async def download_validated(source: ResolvedSource) -> tuple[str, str, str, Optional[str], Optional[float]]:
-    """Scarica e valida la sorgente. Restituisce (dir, path, container, filename, durata)."""
     tmpdir = tempfile.mkdtemp(prefix="clipforge-ingest-")
     path = os.path.join(tmpdir, "video.bin")
     timeout = httpx.Timeout(DOWNLOAD_TIMEOUT_SEC, connect=15.0)
@@ -364,44 +503,47 @@ async def ingest(request: Request):
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return error(400, "URL non valido: sono ammessi solo link http:// o https://.", "invalid_url")
 
-    if is_youtube(url):
-        return error(
-            422,
-            "I link YouTube non sono supportati da questo servizio: YouTube non offre un accesso autorizzato al download del file. "
-            "Usa un link diretto MP4/MOV/WebM, un link condiviso pubblico di Google Drive o Dropbox, oppure carica il file.",
-            "youtube_not_supported",
-        )
-
     resolver = find_resolver(url)
-    if resolver is None:
-        return error(
-            422,
-            "Link non supportato: usa un URL diretto che termina con .mp4, .mov o .webm, oppure un link condiviso pubblico di Google Drive o Dropbox.",
-            "unsupported_link",
-        )
+    used_ytdlp = False
+    source: Optional[ResolvedSource] = None
+
     try:
-        source = resolver.resolve(url)
+        if resolver is not None and not is_youtube(url):
+            source = resolver.resolve(url)
+            await validate_public_url(source.download_url)
+            tmpdir, path, container, filename, duration = await download_validated(source)
+        else:
+            await validate_public_url(url)
+            used_ytdlp = True
+            tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
+            if duration is None:
+                duration = await probe_duration(path)
     except ValueError as exc:
         return error(400, str(exc), "invalid_url")
-
-    try:
-        await validate_public_url(source.download_url)
-        tmpdir, path, container, filename, duration = await download_validated(source)
     except IngestError as exc:
         return error(exc.status, exc.message, exc.code)
 
-    title = filename or source.title or f"video.{container}"
+    title = filename or (source.title if source else None) or f"video.{container}"
     media_type = CONTENT_TYPES[container]
     ext = "." + container
     if not title.lower().endswith((".mp4", ".mov", ".webm")):
         title = f"{title}{ext}"
 
     if wants_json(request):
-        cleanup(tmpdir)
         token = os.environ.get("VIDEO_INGEST_TOKEN", "").strip()
+        if used_ytdlp or source is None:
+            _prune_cache()
+            file_id = uuid.uuid4().hex
+            cached_path = os.path.join(CACHE_DIR, f"{file_id}.{container}")
+            shutil.move(path, cached_path)
+            cleanup(tmpdir)
+            dl_url = make_signed_cached_link(request, file_id, container, token)
+        else:
+            cleanup(tmpdir)
+            dl_url = make_signed_link(request, source.download_url, token)
         return JSONResponse(
             content={
-                "downloadUrl": make_signed_link(request, source.download_url, token),
+                "downloadUrl": dl_url,
                 "title": title,
                 "durationSec": duration,
             }
@@ -417,9 +559,26 @@ async def ingest(request: Request):
     )
 
 
+@app.get("/cached/{filename}")
+async def cached_file(filename: str, exp: str = "", sig: str = ""):
+    token = os.environ.get("VIDEO_INGEST_TOKEN", "").strip()
+    if not token:
+        return error(503, "Servizio non configurato: imposta VIDEO_INGEST_TOKEN nelle Environment di Render.", "token_not_configured")
+    if not re.fullmatch(r"[0-9a-f]{32}\.(mp4|mov|webm)", filename):
+        return error(400, "Nome file non valido.", "invalid_filename")
+    if not exp.isdigit() or int(exp) < int(time.time()):
+        return error(403, "Link scaduto o non valido.", "link_expired")
+    if not hmac.compare_digest(sig, _sign(f"cache:{exp}:{filename}", token)):
+        return error(403, "Firma del link non valida.", "invalid_signature")
+    full = os.path.join(CACHE_DIR, filename)
+    if not os.path.isfile(full):
+        return error(404, "File scaduto o non più disponibile.", "not_found")
+    ext = filename.rsplit(".", 1)[-1]
+    return FileResponse(full, media_type=CONTENT_TYPES[ext], filename=filename)
+
+
 @app.get("/files")
 async def files(request: Request, u: str = "", exp: str = "", sig: str = ""):
-    """Scarica il video tramite link firmato temporaneo restituito da /ingest in modalità JSON."""
     token = os.environ.get("VIDEO_INGEST_TOKEN", "").strip()
     if not token:
         return error(503, "Servizio non configurato: imposta VIDEO_INGEST_TOKEN nelle Environment di Render.", "token_not_configured")
