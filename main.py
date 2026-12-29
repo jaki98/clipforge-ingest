@@ -32,12 +32,13 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ValidationError
 from starlette.background import BackgroundTask
 
 from errors import IngestError
 from resolvers import ResolvedSource, find_resolver, is_youtube
+from worker_queue import worker_job_timeout_sec, worker_queue, youtube_timeout_sec
 from youtube import download_youtube_sync, youtube_status_payload
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -129,6 +130,7 @@ async def status(request: Request):
     payload = await asyncio.to_thread(youtube_status_payload)
     payload["status"] = "ok"
     payload["youtubeConcurrency"] = youtube_concurrency()
+    payload["worker"] = worker_queue.status_payload()
     return payload
 
 
@@ -167,6 +169,24 @@ def check_auth(request: Request) -> Optional[JSONResponse]:
     admin_ok = _token_matches(provided, admin) if admin else False
     if not (user_ok or admin_ok):
         return error(401, "Token non valido.", "unauthorized")
+    return None
+
+
+def check_worker_auth(request: Request) -> Optional[JSONResponse]:
+    expected = os.environ.get("WORKER_TOKEN", "").strip()
+    if not expected:
+        return error(
+            503,
+            "Worker non configurato: imposta WORKER_TOKEN nelle Environment di Render.",
+            "worker_token_not_configured",
+        )
+    header = request.headers.get("authorization", "")
+    scheme, _, provided = header.partition(" ")
+    provided = provided.strip()
+    if scheme.lower() != "bearer" or not provided:
+        return error(401, "Autenticazione mancante: serve l'header Authorization: Bearer <token>.", "unauthorized")
+    if not _token_matches(provided, expected):
+        return error(401, "Token worker non valido.", "unauthorized")
     return None
 
 
@@ -335,12 +355,15 @@ def _prune_cache(max_age_sec: int = 1800) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], Optional[float]]:
+def _download_with_ytdlp_sync(
+    url: str, timeout_sec: Optional[float] = None
+) -> tuple[str, str, str, Optional[str], Optional[float]]:
     return download_youtube_sync(
         url,
         max_bytes=max_video_bytes(),
         max_duration_sec=max_duration_sec(),
         detect_container=detect_container,
+        timeout_sec=timeout_sec,
     )
 
 
@@ -418,6 +441,28 @@ def wants_json(request: Request) -> bool:
     return "application/json" in accept and "video/" not in accept and "*/*" not in accept
 
 
+async def _try_home_worker(url: str, started: float) -> Optional[tuple[str, str, Optional[str], Optional[float]]]:
+    budget = youtube_timeout_sec() - (time.monotonic() - started)
+    wait_for = min(worker_job_timeout_sec(), max(5.0, budget - 20.0))
+    job = await worker_queue.enqueue(url)
+    log.info("YouTube job %s assegnabile al worker domestico, attesa %.0fs", job.id, wait_for)
+    try:
+        await asyncio.wait_for(job.done.wait(), timeout=wait_for)
+    except asyncio.TimeoutError:
+        await worker_queue.abandon(job.id)
+        log.warning("Worker domestico in timeout sul job %s; fallback yt-dlp su Render", job.id)
+        return None
+    if job.status == "done" and job.cache_name and job.container:
+        log.info("YouTube job %s completato dal worker domestico", job.id)
+        return job.cache_name, job.container, job.title, job.duration
+    log.warning(
+        "Worker domestico fallito sul job %s (%s); fallback yt-dlp su Render",
+        job.id,
+        job.error_code or job.status,
+    )
+    return None
+
+
 @app.post("/ingest")
 async def ingest(request: Request):
     auth_error = check_auth(request)
@@ -444,6 +489,8 @@ async def ingest(request: Request):
     resolver = find_resolver(url)
     used_ytdlp = False
     source: Optional[ResolvedSource] = None
+    cached_name: Optional[str] = None
+    tmpdir = ""
 
     try:
         if resolver is not None and not is_youtube(url):
@@ -453,11 +500,33 @@ async def ingest(request: Request):
         else:
             await validate_public_url(url)
             used_ytdlp = True
-            if is_youtube(url):
-                async with youtube_semaphore():
-                    tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
+            youtube_started = time.monotonic()
+            worker_result = None
+            if is_youtube(url) and worker_queue.worker_online():
+                worker_result = await _try_home_worker(url, youtube_started)
+            if worker_result is not None:
+                cached_name, container, filename, duration = worker_result
+                path = os.path.join(CACHE_DIR, cached_name)
+                tmpdir = ""
             else:
-                tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
+                remaining = None
+                if is_youtube(url):
+                    remaining = youtube_timeout_sec() - (time.monotonic() - youtube_started)
+                    if remaining < 8:
+                        raise IngestError(
+                            504,
+                            "Timeout: il download da YouTube ha superato il tempo massimo.",
+                            "timeout",
+                        )
+                if is_youtube(url):
+                    async with youtube_semaphore():
+                        tmpdir, path, container, filename, duration = await asyncio.to_thread(
+                            _download_with_ytdlp_sync, url, remaining
+                        )
+                else:
+                    tmpdir, path, container, filename, duration = await asyncio.to_thread(
+                        _download_with_ytdlp_sync, url, remaining
+                    )
             if duration is None:
                 duration = await probe_duration(path)
     except ValueError as exc:
@@ -474,12 +543,16 @@ async def ingest(request: Request):
     if wants_json(request):
         token = os.environ.get("VIDEO_INGEST_TOKEN", "").strip()
         if used_ytdlp or source is None:
-            _prune_cache()
-            file_id = uuid.uuid4().hex
-            cached_path = os.path.join(CACHE_DIR, f"{file_id}.{container}")
-            shutil.move(path, cached_path)
-            cleanup(tmpdir)
-            dl_url = make_signed_cached_link(request, file_id, container, token)
+            if cached_name:
+                file_id, container_from_name = cached_name.rsplit(".", 1)
+                dl_url = make_signed_cached_link(request, file_id, container_from_name, token)
+            else:
+                _prune_cache()
+                file_id = uuid.uuid4().hex
+                cached_path = os.path.join(CACHE_DIR, f"{file_id}.{container}")
+                shutil.move(path, cached_path)
+                cleanup(tmpdir)
+                dl_url = make_signed_cached_link(request, file_id, container, token)
         else:
             cleanup(tmpdir)
             dl_url = make_signed_link(request, source.download_url, token)
@@ -497,8 +570,158 @@ async def ingest(request: Request):
         media_type=media_type,
         filename=safe_name,
         headers={"X-Video-Title": safe_name, "X-Video-Duration": "" if duration is None else str(duration)},
-        background=BackgroundTask(cleanup, tmpdir),
+        background=BackgroundTask(cleanup, tmpdir) if tmpdir else None,
     )
+
+
+async def _stream_request_to_file(request: Request, dest: str, limit: int) -> int:
+    total = 0
+    with open(dest, "wb") as fh:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit:
+                raise IngestError(
+                    413,
+                    f"Il video supera la dimensione massima di {limit // (1024 * 1024)} MB.",
+                    "too_large",
+                )
+            fh.write(chunk)
+    return total
+
+
+async def _save_worker_upload(request: Request, dest: str) -> tuple[Optional[str], Optional[float]]:
+    limit = max_video_bytes()
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > limit + 1024 * 1024:
+        raise IngestError(
+            413,
+            f"Il video supera la dimensione massima di {limit // (1024 * 1024)} MB.",
+            "too_large",
+        )
+    content_type = (request.headers.get("content-type") or "").lower()
+    title = request.headers.get("x-video-title")
+    duration_raw = request.headers.get("x-video-duration")
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise IngestError(400, "Upload worker non valido: manca il file.", "invalid_body")
+        title = str(form.get("title") or title or "") or None
+        duration_raw = form.get("durationSec") or duration_raw
+        total = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = await upload.read(1024 * 256)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise IngestError(
+                        413,
+                        f"Il video supera la dimensione massima di {limit // (1024 * 1024)} MB.",
+                        "too_large",
+                    )
+                fh.write(chunk)
+    else:
+        await _stream_request_to_file(request, dest, limit)
+    duration = None
+    if duration_raw not in (None, ""):
+        try:
+            duration = float(duration_raw)
+        except (TypeError, ValueError):
+            duration = None
+    return (str(title).strip() or None), duration
+
+
+@app.get("/worker/next")
+async def worker_next(request: Request):
+    auth_error = check_worker_auth(request)
+    if auth_error is not None:
+        return auth_error
+    worker_queue.prune()
+    job = await worker_queue.next_job(worker_queue_poll_sec())
+    if job is None:
+        return Response(status_code=204)
+    return {"id": job.id, "url": job.url}
+
+
+def worker_queue_poll_sec() -> float:
+    from worker_queue import WORKER_POLL_SEC
+
+    return WORKER_POLL_SEC
+
+
+@app.post("/worker/upload/{job_id}")
+async def worker_upload(job_id: str, request: Request):
+    auth_error = check_worker_auth(request)
+    if auth_error is not None:
+        return auth_error
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        return error(400, "Job non valido.", "invalid_job")
+    job = worker_queue.get(job_id)
+    if job is None or job.status != "assigned":
+        return error(404, "Job non trovato o non più assegnato.", "job_not_found")
+
+    tmpdir = tempfile.mkdtemp(prefix="clipforge-worker-")
+    dest = os.path.join(tmpdir, "upload.bin")
+    try:
+        title, duration = await _save_worker_upload(request, dest)
+        if duration is not None and duration > max_duration_sec():
+            raise IngestError(
+                413,
+                f"Il video dura più del limite consentito ({max_duration_sec() // 60} minuti).",
+                "too_long",
+            )
+        with open(dest, "rb") as fh:
+            head = fh.read(64)
+        container = detect_container(head)
+        if container is None:
+            raise IngestError(415, "Il file caricato non è in formato MP4, MOV o WebM valido.", "unsupported_media")
+        if duration is None:
+            duration = await probe_duration(dest)
+        _prune_cache()
+        file_id = uuid.uuid4().hex
+        cache_name = f"{file_id}.{container}"
+        cached_path = os.path.join(CACHE_DIR, cache_name)
+        shutil.move(dest, cached_path)
+        await worker_queue.complete(
+            job_id,
+            cache_name=cache_name,
+            container=container,
+            title=title,
+            duration=duration,
+        )
+        return {"status": "ok", "id": job_id}
+    except IngestError as exc:
+        return error(exc.status, exc.message, exc.code)
+    except RuntimeError:
+        return error(409, "Job non più in attesa.", "job_closed")
+    finally:
+        cleanup(tmpdir)
+
+
+@app.post("/worker/fail/{job_id}")
+async def worker_fail(job_id: str, request: Request):
+    auth_error = check_worker_auth(request)
+    if auth_error is not None:
+        return auth_error
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        return error(400, "Job non valido.", "invalid_job")
+    try:
+        raw = await request.json()
+    except Exception:
+        raw = {}
+    code = str((raw or {}).get("code") or "worker_failed")[:80]
+    message = str((raw or {}).get("error") or (raw or {}).get("message") or "Download worker fallito.")[:300]
+    try:
+        await worker_queue.fail(job_id, code, message)
+    except KeyError:
+        return error(404, "Job non trovato.", "job_not_found")
+    except RuntimeError:
+        return error(409, "Job non più in attesa.", "job_closed")
+    return {"status": "ok", "id": job_id}
 
 
 @app.get("/cached/{filename}")

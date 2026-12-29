@@ -13,6 +13,12 @@ services:
         sync: false
       - key: VIDEO_INGEST_ADMIN_TOKEN
         sync: false
+      - key: WORKER_TOKEN
+        sync: false
+      - key: WORKER_JOB_TIMEOUT_SEC
+        value: "200"
+      - key: YOUTUBE_TIMEOUT_SEC
+        value: "270"
       - key: MAX_VIDEO_MB
         value: "250"
       - key: YTDLP_PROXY_LIST

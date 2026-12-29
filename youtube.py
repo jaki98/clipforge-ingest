@@ -565,9 +565,11 @@ def download_youtube_sync(
     max_bytes: int,
     max_duration_sec: int,
     detect_container,
+    timeout_sec: Optional[float] = None,
 ) -> tuple[str, str, str, Optional[str], Optional[float]]:
     tmpdir = tempfile.mkdtemp(prefix="clipforge-ytdlp-")
-    deadline = time.monotonic() + YOUTUBE_TOTAL_TIMEOUT_SEC
+    budget = YOUTUBE_TOTAL_TIMEOUT_SEC if timeout_sec is None else max(5.0, float(timeout_sec))
+    deadline = time.monotonic() + budget
     cookie_path = _write_cookie_file(tmpdir)
     last_err = ""
     last_kind = "ytdlp_failed"

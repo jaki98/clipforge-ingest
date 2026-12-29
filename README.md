@@ -22,7 +22,7 @@ Risponde `200` con `{"status": "ok"}`. Usato da Render come health check.
 
 ### `GET /status`
 
-Protetto da `Authorization: Bearer <VIDEO_INGEST_TOKEN>`. Restituisce versione yt-dlp, raggiungibilità del provider PO token, numero di proxy, stato cookie (`missing` / `valid` / `expired-detected`), timestamp e codice dell'ultimo successo o fallimento YouTube.
+Protetto da `Authorization: Bearer <VIDEO_INGEST_TOKEN>`. Restituisce versione yt-dlp, raggiungibilità del provider PO token, numero di proxy, stato cookie (`missing` / `valid` / `expired-detected`), timestamp e codice dell'ultimo successo o fallimento YouTube, e lo stato del worker domestico (`online`, `lastSeenAt`, job completati/falliti).
 
 ### `POST /ingest`
 
@@ -93,6 +93,8 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 | --- | --- | --- |
 | `VIDEO_INGEST_TOKEN` | Sì | Token segreto condiviso con ClipForge AI; usato anche per firmare i link `/cached` e `/files` |
 | `VIDEO_INGEST_ADMIN_TOKEN` | No | Secondo Bearer opzionale per test operatore. Non firma i link. |
+| `WORKER_TOKEN` | No | Bearer del worker domestico. Separato da `VIDEO_INGEST_TOKEN`. |
+| `WORKER_JOB_TIMEOUT_SEC` | No | Attesa massima del worker prima del fallback yt-dlp su Render (default 200) |
 | `MAX_VIDEO_MB` | No | Dimensione massima del video in MB (default 250) |
 | `MAX_DURATION_SEC` | No | Durata massima in secondi (default 3600) |
 | `DOWNLOAD_TIMEOUT_SEC` | No | Timeout download HTTP non-YouTube (default 240) |
@@ -108,12 +110,33 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 Il repository contiene `Dockerfile` e `render.yaml` (Web Service gratuito, runtime Docker, regione Frankfurt, health check `/healthz`). L'immagine include Deno, ffmpeg, yt-dlp, il plugin `bgutil-ytdlp-pot-provider` 2.0.2 e il server POT nella stessa istanza. Piano Free = 1 container, 512 MB RAM.
 
 1. Crea su Render un **Web Service** collegato a questo repository, runtime **Docker**, piano **Free**, regione **Frankfurt**.
-2. In **Environment** aggiungi `VIDEO_INGEST_TOKEN` con un valore casuale lungo (es. `openssl rand -hex 32`). Per i test operatore puoi aggiungere anche `VIDEO_INGEST_ADMIN_TOKEN`.
+2. In **Environment** aggiungi `VIDEO_INGEST_TOKEN` con un valore casuale lungo (es. `openssl rand -hex 32`). Per i test operatore puoi aggiungere anche `VIDEO_INGEST_ADMIN_TOKEN`. Per il PC di casa aggiungi `WORKER_TOKEN`.
 3. Se hai proxy, imposta `YTDLP_PROXY_LIST` (preferito) oppure `YTDLP_PROXY`. Per traffico pubblico intenso usa proxy residenziali a rotazione nella stessa variabile.
 4. Lascia `YTDLP_COOKIES_B64` vuoto per i video pubblici. Aggiungilo solo se servono video con limiti di età.
 5. Attendi che il deploy sia **Live**, verifica `GET /healthz` e `GET /status` con il Bearer token. In `/status` deve comparire `potProvider.reachable: true`.
 
 Nota: sul piano gratuito il servizio va in sospensione dopo circa 15 minuti di inattività; la prima richiesta successiva può richiedere 30–60 secondi. L'auto-deploy può restare spento: dopo un push su `main` lancia il deploy a mano.
+
+## Worker domestico (PC di casa)
+
+Il PC Windows di casa può scaricare i video YouTube dal proprio IP residenziale e ricaricarli sul server. Non serve tunnel né porta aperta: il worker fa long-poll HTTPS verso Render.
+
+1. Su Render imposta `WORKER_TOKEN` con un valore casuale lungo, diverso da `VIDEO_INGEST_TOKEN`.
+2. Sul PC di casa, dalla cartella `home-worker` del repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ServerUrl "https://clipforge-ingest.onrender.com" -WorkerToken "<WORKER_TOKEN>"
+```
+
+Lo script installa Python 3.12, FFmpeg e Deno se mancano, crea `%LOCALAPPDATA%\ClipForgeWorker`, registra l'attività pianificata `ClipForgeHomeWorker` all'accesso e avvia il worker. Per rimuoverlo:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+Quando il worker è online (`GET /status` → `worker.online: true`), `POST /ingest` su un link YouTube affida il job al PC di casa e attende il file. Se il worker non risponde, fallisce o scade `WORKER_JOB_TIMEOUT_SEC`, il server riprova con yt-dlp su Render entro `YOUTUBE_TIMEOUT_SEC`. La risposta all'app resta `{downloadUrl, title, durationSec}` con link firmato da `VIDEO_INGEST_TOKEN`.
+
+Il worker scarica al massimo 720p, un job alla volta, e scrive il log in `%LOCALAPPDATA%\ClipForgeWorker\worker.log`.
 
 ## Collegamento con ClipForge AI
 
