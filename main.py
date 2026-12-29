@@ -15,7 +15,6 @@ e link YouTube tramite yt-dlp (protetti da VIDEO_INGEST_TOKEN e conferma diritti
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import ipaddress
@@ -32,18 +31,36 @@ from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import httpx
-import yt_dlp
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ValidationError
 from starlette.background import BackgroundTask
 
+from errors import IngestError
 from resolvers import ResolvedSource, find_resolver, is_youtube
+from youtube import download_youtube_sync, youtube_status_payload
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("clipforge-ingest")
 
-app = FastAPI(title="ClipForge Ingest", version="1.1.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="ClipForge Ingest", version="1.2.0", docs_url=None, redoc_url=None)
+
+_youtube_sem: Optional[asyncio.Semaphore] = None
+
+
+def youtube_concurrency() -> int:
+    try:
+        value = int(os.environ.get("YTDLP_MAX_CONCURRENT", "1"))
+    except ValueError:
+        value = 1
+    return 1 if value < 1 else min(value, 2)
+
+
+def youtube_semaphore() -> asyncio.Semaphore:
+    global _youtube_sem
+    if _youtube_sem is None:
+        _youtube_sem = asyncio.Semaphore(youtube_concurrency())
+    return _youtube_sem
 
 MAX_REDIRECTS = 6
 ALLOWED_PORTS = {80, 443}
@@ -100,8 +117,19 @@ async def root() -> dict:
     return {
         "service": "clipforge-ingest",
         "status": "ok",
-        "endpoints": {"health": "GET /healthz", "ingest": "POST /ingest"},
+        "endpoints": {"health": "GET /healthz", "status": "GET /status", "ingest": "POST /ingest"},
     }
+
+
+@app.get("/status")
+async def status(request: Request):
+    auth_error = check_auth(request)
+    if auth_error is not None:
+        return auth_error
+    payload = await asyncio.to_thread(youtube_status_payload)
+    payload["status"] = "ok"
+    payload["youtubeConcurrency"] = youtube_concurrency()
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -131,14 +159,6 @@ def check_auth(request: Request) -> Optional[JSONResponse]:
 # --------------------------------------------------------------------------- #
 # Protezione SSRF
 # --------------------------------------------------------------------------- #
-
-
-class IngestError(Exception):
-    def __init__(self, status: int, message: str, code: str):
-        super().__init__(message)
-        self.status = status
-        self.message = message
-        self.code = code
 
 
 def _ip_is_public(ip: str) -> bool:
@@ -302,122 +322,12 @@ def _prune_cache(max_age_sec: int = 1800) -> None:
 
 
 def _download_with_ytdlp_sync(url: str) -> tuple[str, str, str, Optional[str], Optional[float]]:
-    tmpdir = tempfile.mkdtemp(prefix="clipforge-ytdlp-")
-    limit = max_video_bytes()
-    max_dur = max_duration_sec()
-
-    cookie_path: Optional[str] = None
-    cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
-    if cookies_b64:
-        try:
-            raw_cookies = base64.b64decode(cookies_b64)
-            if raw_cookies.startswith((b"\xff\xfe", b"\xfe\xff")):
-                raw_cookies = raw_cookies.decode("utf-16").encode("utf-8")
-            cookie_path = os.path.join(tmpdir, "cookies.txt")
-            with open(cookie_path, "wb") as cf:
-                cf.write(raw_cookies)
-            log.info("Loaded YTDLP_COOKIES_B64 (%d bytes)", len(raw_cookies))
-        except Exception as exc:
-            log.warning("Failed to decode YTDLP_COOKIES_B64: %s", exc)
-            cookie_path = None
-
-    proxy = os.environ.get("YTDLP_PROXY", "").strip() or None
-    # (extractor_args, use_cookies)
-    # web_embedded senza cookie bypassa i blocchi datacenter/SABR su video pubblici via HLS;
-    # seguono profili con cookie per video con limiti di età o accesso richiesto.
-    client_profiles = [
-        ({"youtube": {"player_client": ["web_embedded"]}}, False),
-        ({"youtube": {"player_client": ["web_embedded"]}}, True),
-        ({"youtube": {"player_client": ["web", "mweb"]}}, True),
-        (None, True),
-    ]
-
-    last_err = ""
-    info = None
-    out_template = os.path.join(tmpdir, "video.%(ext)s")
-
-    try:
-        for extractor_args, use_cookies in client_profiles:
-            if use_cookies and not cookie_path:
-                continue
-            ydl_opts = {
-                "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[height<=1080]/best",
-                "merge_output_format": "mp4",
-                "outtmpl": out_template,
-                "noplaylist": True,
-                "quiet": False,
-                "no_warnings": False,
-                "max_filesize": limit,
-                "socket_timeout": 30,
-                "source_address": "0.0.0.0",
-                "retries": 2,
-                "js_runtimes": {"deno": {"path": "/usr/local/bin/deno"}},
-                "remote_components": {"ejs:github"},
-            }
-            if use_cookies and cookie_path:
-                ydl_opts["cookiefile"] = cookie_path
-            if proxy:
-                ydl_opts["proxy"] = proxy
-            if extractor_args:
-                ydl_opts["extractor_args"] = extractor_args
-
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    meta = ydl.extract_info(url, download=False)
-                    if not meta:
-                        raise IngestError(422, "Impossibile leggere i metadati del video.", "ytdlp_metadata_error")
-                    dur = meta.get("duration")
-                    if dur and float(dur) > max_dur:
-                        raise IngestError(
-                            413,
-                            f"Il video dura più del limite consentito ({max_dur // 60} minuti).",
-                            "too_long",
-                        )
-                    info = ydl.extract_info(url, download=True)
-                break
-            except IngestError:
-                raise
-            except Exception as exc:
-                last_err = str(exc)
-                log.warning("yt-dlp attempt failed (profile=%s cookies=%s): %s", extractor_args, use_cookies, last_err[:240])
-                continue
-
-        if info is None:
-            low = last_err.lower()
-            if "sign in to confirm" in low or "bot" in low or "429" in low or "too many requests" in low:
-                raise IngestError(
-                    429,
-                    "YouTube ha limitato temporaneamente l'IP del server Render. "
-                    "Aggiungi YTDLP_COOKIES_B64 o YTDLP_PROXY nelle Environment di Render per sbloccarlo.",
-                    "youtube_rate_limited",
-                )
-            if "private video" in low or "unavailable" in low:
-                raise IngestError(422, "Video privato o non disponibile su YouTube.", "video_unavailable")
-            raise IngestError(422, f"Impossibile scaricare il video dal link: {last_err[:180]}", "ytdlp_failed")
-
-        candidates = [
-            os.path.join(tmpdir, f)
-            for f in os.listdir(tmpdir)
-            if f.startswith("video.") and not f.endswith(".part")
-        ]
-        if not candidates:
-            raise IngestError(502, "Download completato ma file video non trovato.", "missing_output")
-        path = sorted(candidates, key=lambda p: os.path.getsize(p), reverse=True)[0]
-        if os.path.getsize(path) > limit:
-            raise IngestError(413, f"Il video supera la dimensione massima di {limit // (1024 * 1024)} MB.", "too_large")
-
-        with open(path, "rb") as fh:
-            head = fh.read(64)
-        container = detect_container(head)
-        if container is None:
-            raise IngestError(415, "Il file scaricato non è in formato MP4, MOV o WebM valido.", "unsupported_media")
-
-        title = info.get("title") or f"video.{container}"
-        duration = float(info["duration"]) if info.get("duration") else None
-        return tmpdir, path, container, title, round(duration, 2) if duration else None
-    except Exception:
-        cleanup(tmpdir)
-        raise
+    return download_youtube_sync(
+        url,
+        max_bytes=max_video_bytes(),
+        max_duration_sec=max_duration_sec(),
+        detect_container=detect_container,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -529,7 +439,11 @@ async def ingest(request: Request):
         else:
             await validate_public_url(url)
             used_ytdlp = True
-            tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
+            if is_youtube(url):
+                async with youtube_semaphore():
+                    tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
+            else:
+                tmpdir, path, container, filename, duration = await asyncio.to_thread(_download_with_ytdlp_sync, url)
             if duration is None:
                 duration = await probe_duration(path)
     except ValueError as exc:

@@ -13,3 +13,11 @@ services:
         sync: false
       - key: MAX_VIDEO_MB
         value: "250"
+      - key: YTDLP_PROXY_LIST
+        sync: false
+      - key: YTDLP_PROXY
+        sync: false
+      - key: YTDLP_COOKIES_B64
+        sync: false
+      - key: YTDLP_MAX_CONCURRENT
+        value: "1"

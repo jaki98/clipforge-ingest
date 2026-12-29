@@ -12,8 +12,8 @@ Per aggiungere un provider:
    es. link di condivisione pubblici o API ufficiali con credenziali).
 3. Registralo con `register_resolver(MioResolver())`.
 
-Non aggiungere resolver che scaricano da piattaforme che non lo consentono
-(es. YouTube): il servizio li rifiuta esplicitamente.
+I link YouTube non passano da questi resolver: `main.py` li scarica con yt-dlp
+dopo autenticazione e conferma dei diritti.
 """
 
 from __future__ import annotations

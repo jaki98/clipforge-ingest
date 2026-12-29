@@ -10,15 +10,19 @@ Riceve un link, scarica il video da una sorgente **autorizzata**, lo valida e lo
 | URL diretto che termina con `.mp4`, `.mov` o `.webm` | Sì |
 | Link condiviso pubblico di Google Drive | Sì |
 | Link condiviso di Dropbox | Sì |
-| Link YouTube | **No** — YouTube non offre un accesso autorizzato al download del file; il servizio risponde con un errore chiaro in italiano |
+| Link YouTube | Sì, tramite yt-dlp, con conferma diritti e `VIDEO_INGEST_TOKEN` |
 
-Il servizio **non** usa `yt-dlp` né altri strumenti che aggirano i controlli di accesso delle piattaforme.
+I download YouTube **non dipendono da un export cookie del browser**. Il container avvia il provider PO token [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) su `127.0.0.1:4416` e yt-dlp ottiene i token in automatico. I cookie restano opzionali, per video con limiti di età o accesso da account.
 
 ## Contratto
 
 ### `GET /healthz`
 
 Risponde `200` con `{"status": "ok"}`. Usato da Render come health check.
+
+### `GET /status`
+
+Protetto da `Authorization: Bearer <VIDEO_INGEST_TOKEN>`. Restituisce versione yt-dlp, raggiungibilità del provider PO token, numero di proxy, stato cookie (`missing` / `valid` / `expired-detected`), timestamp e codice dell'ultimo successo o fallimento YouTube.
 
 ### `POST /ingest`
 
@@ -44,26 +48,43 @@ Gli header `X-Video-Title` e `X-Video-Duration` riportano nome e durata.
 { "downloadUrl": "https://<servizio>.onrender.com/files?u=...&exp=...&sig=...", "title": "video.mp4", "durationSec": 12.34 }
 ```
 
-`downloadUrl` è un link firmato temporaneo (valido 1 ora) servito da questo stesso servizio su `GET /files`: funziona anche per Google Drive e Dropbox, perché il file viene riscaricato e rivalidato al momento del download. Non contiene il token.
+Per YouTube e per gli URL risolti con yt-dlp, `downloadUrl` punta a `GET /cached/...` (file temporaneo firmato). Per Drive, Dropbox e URL diretti resta `GET /files?...`.
 
 **Errori** (JSON `{"error": "messaggio in italiano", "code": "..."}`)
 
-| Codice HTTP | Quando |
-| --- | --- |
-| 400 | JSON non valido, `authorizationConfirmed` diverso da `true`, URL non HTTP(S), URL verso indirizzi interni/privati (protezione SSRF) |
-| 401 | Header `Authorization` mancante o token errato |
-| 413 | Video oltre `MAX_VIDEO_MB` (default 250) |
-| 415 | Il contenuto scaricato non è un MP4, MOV o WebM (controllo dei magic bytes) |
-| 422 | Link YouTube, link non supportato, file non pubblico o non trovato |
-| 502 / 504 | Errore o timeout del server remoto |
-| 503 | `VIDEO_INGEST_TOKEN` non impostato sul servizio (l'endpoint non resta mai senza autenticazione) |
+| Codice HTTP | `code` | Quando |
+| --- | --- | --- |
+| 400 | `invalid_body`, `invalid_url`, `ssrf_blocked`, `authorization_required` | JSON non valido, conferma diritti mancante, URL non HTTP(S) o verso indirizzi interni |
+| 401 | `unauthorized` | Header `Authorization` mancante o token errato |
+| 413 | `too_large`, `too_long` | Video oltre `MAX_VIDEO_MB` o `MAX_DURATION_SEC` |
+| 415 | `unsupported_media` | Il contenuto non è MP4, MOV o WebM |
+| 422 | `video_unavailable`, `age_restricted`, `not_public`, `not_found`, `ytdlp_failed` | Video YouTube non disponibile, file non pubblico, download fallito |
+| 429 | `youtube_bot_check` | YouTube chiede di confermare che non sei un bot, oppure 403/429 dopo tutti i proxy |
+| 502 / 504 | `upstream_error`, `timeout` | Errore remoto o timeout (YouTube: massimo 150 secondi) |
+| 503 | `token_not_configured` | `VIDEO_INGEST_TOKEN` non impostato |
+
+## Download YouTube
+
+Ordine per ogni richiesta:
+
+1. Profili **senza cookie**: `web_embedded`, poi `tv`, `mweb`, `web_safari`, poi i client predefiniti di yt-dlp.
+2. Profili **con cookie**, solo se `YTDLP_COOKIES_B64` è presente e non risulta scaduto.
+3. Per ogni tentativo si usano i proxy di `YTDLP_PROXY_LIST` / `YTDLP_PROXY` in ordine casuale. In caso di bot-check, 403 o 429 il proxy va in cooldown breve e si passa al successivo. Il collegamento **diretto** è sempre l'ultimo.
+4. Le estrazioni YouTube sono serializzate (1, massimo 2 in parallelo). Drive, Dropbox e URL diretti non usano questo limite.
+
+Se yt-dlp segnala che i cookie non sono più validi, il servizio scrive un solo WARNING, espone `cookieState: expired-detected` su `/status` e salta i profili con cookie per tutta la vita del processo.
+
+Password dei proxy e contenuto dei cookie non vengono scritti nei log.
+
+Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il superamento dei blocchi sugli IP datacenter. Su Render Free l'IP del servizio può ricevere 403/429. Per traffico pubblico intenso l'opzione affidabile è un **proxy residenziale a rotazione**, impostato in `YTDLP_PROXY_LIST` (o `YTDLP_PROXY`).
 
 ## Sicurezza
 
 - Autenticazione obbligatoria con `Authorization: Bearer <VIDEO_INGEST_TOKEN>`, confronto a tempo costante (`hmac.compare_digest`).
 - Protezione SSRF: solo `http`/`https`, solo porte 80 e 443, rifiuto di indirizzi loopback, privati, link-local, multicast, riservati e CGNAT; ogni redirect viene ricontrollato.
 - Validazione del contenuto tramite magic bytes (box `ftyp` per MP4/MOV, header EBML per WebM) e limite di dimensione applicato anche durante lo streaming.
-- Nessun segreto nel repository: il token si imposta solo nelle Environment di Render e nei Secrets di ClipForge AI.
+- Il server PO token ascolta solo su `127.0.0.1` dentro il container.
+- Nessun segreto nel repository: token, proxy e cookie si impostano solo nelle Environment di Render.
 
 ## Variabili d'ambiente
 
@@ -71,18 +92,26 @@ Gli header `X-Video-Title` e `X-Video-Duration` riportano nome e durata.
 | --- | --- | --- |
 | `VIDEO_INGEST_TOKEN` | Sì | Token segreto condiviso con ClipForge AI |
 | `MAX_VIDEO_MB` | No | Dimensione massima del video in MB (default 250) |
-| `DOWNLOAD_TIMEOUT_SEC` | No | Timeout del download in secondi (default 240) |
+| `MAX_DURATION_SEC` | No | Durata massima in secondi (default 3600) |
+| `DOWNLOAD_TIMEOUT_SEC` | No | Timeout download HTTP non-YouTube (default 240) |
+| `YOUTUBE_TIMEOUT_SEC` | No | Tempo massimo metadata+download YouTube (default 150) |
+| `YTDLP_MAX_CONCURRENT` | No | Estrazioni YouTube contemporanee, 1 o 2 (default 1) |
+| `YTDLP_PROXY` | No | Un solo proxy, compatibilità con la configurazione precedente |
+| `YTDLP_PROXY_LIST` | No | Pool di proxy: URL oppure righe Webshare `ip:port:user:pass`, separati da newline, virgola o spazio |
+| `YTDLP_COOKIES_B64` | No | Cookie Netscape YouTube in base64, solo se servono video con account/età |
 | `PORT` | No | Porta HTTP (impostata da Render) |
 
 ## Deploy su Render
 
-Il repository contiene `Dockerfile` e `render.yaml` (Web Service gratuito, runtime Docker, regione Frankfurt, health check `/healthz`).
+Il repository contiene `Dockerfile` e `render.yaml` (Web Service gratuito, runtime Docker, regione Frankfurt, health check `/healthz`). L'immagine include Deno, ffmpeg, yt-dlp, il plugin `bgutil-ytdlp-pot-provider` 2.0.2 e il server POT nella stessa istanza. Piano Free = 1 container, 512 MB RAM.
 
 1. Crea su Render un **Web Service** collegato a questo repository, runtime **Docker**, piano **Free**, regione **Frankfurt**.
 2. In **Environment** aggiungi `VIDEO_INGEST_TOKEN` con un valore casuale lungo (es. `openssl rand -hex 32`).
-3. Attendi che il deploy sia **Live** e verifica `https://<servizio>.onrender.com/healthz`.
+3. Se hai proxy, imposta `YTDLP_PROXY_LIST` (preferito) oppure `YTDLP_PROXY`. Per traffico pubblico intenso usa proxy residenziali a rotazione nella stessa variabile.
+4. Lascia `YTDLP_COOKIES_B64` vuoto per i video pubblici. Aggiungilo solo se servono video con limiti di età.
+5. Attendi che il deploy sia **Live**, verifica `GET /healthz` e `GET /status` con il Bearer token. In `/status` deve comparire `potProvider.reachable: true`.
 
-Nota: sul piano gratuito il servizio va in sospensione dopo circa 15 minuti di inattività; la prima richiesta successiva può richiedere 30–60 secondi.
+Nota: sul piano gratuito il servizio va in sospensione dopo circa 15 minuti di inattività; la prima richiesta successiva può richiedere 30–60 secondi. L'auto-deploy può restare spento: dopo un push su `main` lancia il deploy a mano.
 
 ## Collegamento con ClipForge AI
 
@@ -91,7 +120,7 @@ Nei Secrets di ClipForge AI imposta:
 - `VIDEO_INGEST_ENDPOINT` = `https://<servizio>.onrender.com/ingest`
 - `VIDEO_INGEST_TOKEN` = **lo stesso valore** impostato nelle Environment di Render
 
-Da quel momento, in **Nuovo progetto → Incolla link**, i link diretti MP4/MOV/WebM e i link condivisi di Google Drive e Dropbox vengono passati a questo servizio. I link YouTube restano non supportati.
+Da quel momento, in **Nuovo progetto → Incolla link**, i link diretti MP4/MOV/WebM, i link condivisi di Google Drive e Dropbox e i link YouTube vengono passati a questo servizio.
 
 ## Aggiungere un provider autorizzato (`resolvers.py`)
 
@@ -131,5 +160,7 @@ curl -X POST http://localhost:8000/ingest \
   -d '{"url":"https://esempio.com/video.mp4","authorizationConfirmed":true}' \
   --output clip.mp4
 ```
+
+In locale, senza Docker, i download YouTube funzionano solo se Deno, ffmpeg e il server bgutil sono disponibili. Il Dockerfile li include tutti.
 
 Per la durata (`durationSec`) serve `ffprobe` (incluso nel Dockerfile tramite `ffmpeg`).
