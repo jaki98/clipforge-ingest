@@ -12,7 +12,7 @@ Riceve un link, scarica il video da una sorgente **autorizzata**, lo valida e lo
 | Link condiviso di Dropbox | Sì |
 | Link YouTube | Sì, tramite yt-dlp, con conferma diritti e `VIDEO_INGEST_TOKEN` |
 
-I download YouTube **non dipendono da un export cookie del browser**. Il container avvia il provider PO token [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) su `127.0.0.1:4416` e yt-dlp ottiene i token in automatico. I cookie restano opzionali, per video con limiti di età o accesso da account.
+I download YouTube **non dipendono da un export cookie del browser**. Il container avvia il provider PO token [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) su `127.0.0.1:4416` e yt-dlp ottiene i token in automatico. I challenge JS sono risolti con QuickJS, più leggero di Deno sui 512 MB del piano Free; durante lo solve il server POT viene fermato e riavviato. I cookie restano opzionali, per video con limiti di età o accesso da account.
 
 ## Contratto
 
@@ -96,7 +96,7 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 | `MAX_DURATION_SEC` | No | Durata massima in secondi (default 3600) |
 | `DOWNLOAD_TIMEOUT_SEC` | No | Timeout download HTTP non-YouTube (default 240) |
 | `YOUTUBE_TIMEOUT_SEC` | No | Tempo massimo metadata+download YouTube (default 150) |
-| `YTDLP_MAX_CONCURRENT` | No | Estrazioni YouTube contemporanee, 1 o 2 (default 1) |
+| `YTDLP_MAX_CONCURRENT` | No | Ignorato: le estrazioni YouTube restano serializzate a 1 per non superare 512 MB |
 | `YTDLP_PROXY` | No | Un solo proxy, compatibilità con la configurazione precedente |
 | `YTDLP_PROXY_LIST` | No | Pool di proxy: URL oppure righe Webshare `ip:port:user:pass`, separati da newline, virgola o spazio |
 | `YTDLP_COOKIES_B64` | No | Cookie Netscape YouTube in base64, solo se servono video con account/età |

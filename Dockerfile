@@ -13,15 +13,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DENO_PATH=/usr/local/bin/deno \
     DENO_DIR=/opt/bgutil-pot/.cache/deno \
     DENO_NO_PROMPT=1 \
-    DENO_NO_UPDATE_CHECK=1
+    DENO_NO_UPDATE_CHECK=1 \
+    MALLOC_ARENA_MAX=2 \
+    XDG_CACHE_HOME=/home/appuser/.cache \
+    YTDLP_CACHE_DIR=/home/appuser/.cache/yt-dlp \
+    CLIPFORGE_CACHE_DIR=/home/appuser/.cache/clipforge-ingest \
+    QJS_PATH=/usr/bin/qjs \
+    BGUTIL_POT_V8_FLAGS=--max-old-space-size=80
 
-# Deno: challenge JS di yt-dlp e server POT bgutil
+# Deno: server POT bgutil. QuickJS: solver JS più leggero su 512 MB.
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 COPY --from=pot-provider /app /opt/bgutil-pot
 
 # ffmpeg / ffprobe: unione audio+video e durata
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates quickjs \
     && rm -rf /var/lib/apt/lists/* \
     && chmod +x /usr/local/bin/deno
 
@@ -33,8 +39,9 @@ RUN pip install --no-cache-dir --upgrade -r requirements.txt
 COPY . .
 
 RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /home/appuser/.cache/yt-dlp /home/appuser/.cache/clipforge-ingest \
     && chmod +x /app/entrypoint.sh \
-    && chown -R appuser:appuser /app /opt/bgutil-pot
+    && chown -R appuser:appuser /app /opt/bgutil-pot /home/appuser/.cache
 
 USER appuser
 

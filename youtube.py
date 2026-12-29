@@ -10,6 +10,7 @@ Strategia:
 from __future__ import annotations
 
 import base64
+import gc
 import logging
 import os
 import random
@@ -32,6 +33,68 @@ YOUTUBE_TOTAL_TIMEOUT_SEC = float(os.environ.get("YOUTUBE_TIMEOUT_SEC", "150"))
 POT_BASE_URL = os.environ.get("BGUTIL_POT_BASE_URL", "http://127.0.0.1:4416").rstrip("/")
 PROXY_COOLDOWN_SEC = float(os.environ.get("YTDLP_PROXY_COOLDOWN_SEC", "45"))
 DENO_PATH = os.environ.get("DENO_PATH", "/usr/local/bin/deno")
+QJS_PATH = os.environ.get("QJS_PATH", "/usr/bin/qjs")
+YTDLP_CACHE_DIR = os.environ.get(
+    "YTDLP_CACHE_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "yt-dlp"),
+)
+POT_PID_FILE = "/tmp/bgutil-pot.pid"
+_pot_pause_lock = threading.Lock()
+
+
+def _pot_pid() -> Optional[int]:
+    try:
+        return int(open(POT_PID_FILE, encoding="utf-8").read().strip())
+    except Exception:
+        return None
+
+
+def pause_pot_for_solver() -> None:
+    """Il solver QuickJS e il server POT insieme superano i 512 MB: ferma il POT solo durante il solve."""
+    with _pot_pause_lock:
+        try:
+            open("/tmp/bgutil-pot.pause", "w", encoding="utf-8").close()
+        except OSError:
+            pass
+        pid = _pot_pid()
+        if pid:
+            try:
+                os.kill(pid, 15)
+                log.info("POT server sospeso durante lo solve JS per restare entro 512 MB")
+            except ProcessLookupError:
+                pid = None
+            if pid:
+                for _ in range(40):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.05)
+                else:
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass
+
+
+def ensure_pot_running(timeout: float = 8.0) -> bool:
+    try:
+        os.remove("/tmp/bgutil-pot.pause")
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with httpx.Client(timeout=1.0) as client:
+                if client.get(f"{POT_BASE_URL}/ping").status_code == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    log.warning("POT server non di nuovo raggiungibile dopo lo solve JS")
+    return False
 
 _COOKIE_EXPIRED_MARKERS = (
     "cookies are no longer valid",
@@ -106,7 +169,10 @@ class _RedactingLogger:
         log.info("%s", self._keep(msg))
 
     def info(self, msg: str) -> None:
-        log.info("%s", self._keep(msg))
+        text = self._keep(msg)
+        log.info("%s", text)
+        if "Solving JS challenges" in text:
+            pause_pot_for_solver()
 
     def warning(self, msg: str) -> None:
         log.warning("%s", self._keep(msg))
@@ -401,7 +467,8 @@ def _base_ydl_opts(
         "source_address": "0.0.0.0",
         "retries": 2,
         "fragment_retries": 2,
-        "js_runtimes": {"deno": {"path": DENO_PATH}},
+        "js_runtimes": {"quickjs": {"path": QJS_PATH}},
+        "cachedir": YTDLP_CACHE_DIR,
         "remote_components": {"ejs:github"},
         "logger": logger,
         "progress_hooks": [_progress_hook(deadline)],
@@ -515,21 +582,26 @@ def download_youtube_sync(
                 attempt_logger = ydl_opts.pop("_clipforge_logger")
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        meta = ydl.extract_info(url, download=False)
-                        if not meta:
+                        info = ydl.extract_info(url, download=True)
+                        if not info:
                             raise IngestError(422, "Impossibile leggere i metadati del video.", "ytdlp_metadata_error")
-                        dur = meta.get("duration")
+                        dur = info.get("duration")
                         if dur and float(dur) > max_duration_sec:
                             raise IngestError(
                                 413,
                                 f"Il video dura più del limite consentito ({max_duration_sec // 60} minuti).",
                                 "too_long",
                             )
-                        info = ydl.extract_info(url, download=True)
+                    ensure_pot_running()
+                    gc.collect()
                     break
                 except IngestError:
+                    ensure_pot_running()
+                    gc.collect()
                     raise
                 except Exception as exc:
+                    ensure_pot_running()
+                    gc.collect()
                     last_err = str(exc)
                     combined = last_err + "\n" + "\n".join(attempt_logger.messages[-40:])
                     last_kind = _classify(combined)
@@ -596,9 +668,13 @@ def download_youtube_sync(
         return tmpdir, path, container, title, round(duration, 2) if duration else None
     except IngestError as exc:
         record_youtube_failure(exc.code)
+        ensure_pot_running()
+        gc.collect()
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
     except Exception:
         record_youtube_failure("ytdlp_failed")
+        ensure_pot_running()
+        gc.collect()
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise

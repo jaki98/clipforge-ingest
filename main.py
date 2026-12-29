@@ -49,11 +49,8 @@ _youtube_sem: Optional[asyncio.Semaphore] = None
 
 
 def youtube_concurrency() -> int:
-    try:
-        value = int(os.environ.get("YTDLP_MAX_CONCURRENT", "1"))
-    except ValueError:
-        value = 1
-    return 1 if value < 1 else min(value, 2)
+    # Un solo job yt-dlp alla volta: su 512 MB due solve JS in parallelo causano OOM.
+    return 1
 
 
 def youtube_semaphore() -> asyncio.Semaphore:
@@ -67,7 +64,10 @@ ALLOWED_PORTS = {80, 443}
 DOWNLOAD_TIMEOUT_SEC = float(os.environ.get("DOWNLOAD_TIMEOUT_SEC", "240"))
 USER_AGENT = "ClipForgeIngest/1.1 (+https://github.com/jaki98/clipforge-ingest)"
 
-CACHE_DIR = os.path.join(tempfile.gettempdir(), "clipforge-ingest-cache")
+CACHE_DIR = os.environ.get(
+    "CLIPFORGE_CACHE_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "clipforge-ingest"),
+)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 CONTENT_TYPES = {
