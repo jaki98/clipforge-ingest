@@ -137,6 +137,17 @@ async def status(request: Request):
 # --------------------------------------------------------------------------- #
 
 
+def _token_matches(provided: str, expected: str) -> bool:
+    if not expected:
+        return False
+    provided_b = provided.encode("utf-8")
+    expected_b = expected.encode("utf-8")
+    if len(provided_b) != len(expected_b):
+        hmac.compare_digest(expected_b, expected_b)
+        return False
+    return hmac.compare_digest(provided_b, expected_b)
+
+
 def check_auth(request: Request) -> Optional[JSONResponse]:
     expected = os.environ.get("VIDEO_INGEST_TOKEN", "").strip()
     if not expected:
@@ -151,7 +162,10 @@ def check_auth(request: Request) -> Optional[JSONResponse]:
     provided = provided.strip()
     if scheme.lower() != "bearer" or not provided:
         return error(401, "Autenticazione mancante: serve l'header Authorization: Bearer <token>.", "unauthorized")
-    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+    admin = os.environ.get("VIDEO_INGEST_ADMIN_TOKEN", "").strip()
+    user_ok = _token_matches(provided, expected)
+    admin_ok = _token_matches(provided, admin) if admin else False
+    if not (user_ok or admin_ok):
         return error(401, "Token non valido.", "unauthorized")
     return None
 

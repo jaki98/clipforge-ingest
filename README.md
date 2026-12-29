@@ -80,7 +80,7 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 
 ## Sicurezza
 
-- Autenticazione obbligatoria con `Authorization: Bearer <VIDEO_INGEST_TOKEN>`, confronto a tempo costante (`hmac.compare_digest`).
+- Autenticazione obbligatoria con `Authorization: Bearer <VIDEO_INGEST_TOKEN>`, confronto a tempo costante (`hmac.compare_digest`). Se `VIDEO_INGEST_ADMIN_TOKEN` è impostato e non vuoto, anche quel Bearer è accettato per i test operatore. Le firme di `/cached` e `/files` restano basate solo su `VIDEO_INGEST_TOKEN`.
 - Protezione SSRF: solo `http`/`https`, solo porte 80 e 443, rifiuto di indirizzi loopback, privati, link-local, multicast, riservati e CGNAT; ogni redirect viene ricontrollato.
 - Validazione del contenuto tramite magic bytes (box `ftyp` per MP4/MOV, header EBML per WebM) e limite di dimensione applicato anche durante lo streaming.
 - Il server PO token ascolta solo su `127.0.0.1` dentro il container.
@@ -90,7 +90,8 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 
 | Variabile | Obbligatoria | Descrizione |
 | --- | --- | --- |
-| `VIDEO_INGEST_TOKEN` | Sì | Token segreto condiviso con ClipForge AI |
+| `VIDEO_INGEST_TOKEN` | Sì | Token segreto condiviso con ClipForge AI; usato anche per firmare i link `/cached` e `/files` |
+| `VIDEO_INGEST_ADMIN_TOKEN` | No | Secondo Bearer opzionale per test operatore. Non firma i link. |
 | `MAX_VIDEO_MB` | No | Dimensione massima del video in MB (default 250) |
 | `MAX_DURATION_SEC` | No | Durata massima in secondi (default 3600) |
 | `DOWNLOAD_TIMEOUT_SEC` | No | Timeout download HTTP non-YouTube (default 240) |
@@ -106,7 +107,7 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 Il repository contiene `Dockerfile` e `render.yaml` (Web Service gratuito, runtime Docker, regione Frankfurt, health check `/healthz`). L'immagine include Deno, ffmpeg, yt-dlp, il plugin `bgutil-ytdlp-pot-provider` 2.0.2 e il server POT nella stessa istanza. Piano Free = 1 container, 512 MB RAM.
 
 1. Crea su Render un **Web Service** collegato a questo repository, runtime **Docker**, piano **Free**, regione **Frankfurt**.
-2. In **Environment** aggiungi `VIDEO_INGEST_TOKEN` con un valore casuale lungo (es. `openssl rand -hex 32`).
+2. In **Environment** aggiungi `VIDEO_INGEST_TOKEN` con un valore casuale lungo (es. `openssl rand -hex 32`). Per i test operatore puoi aggiungere anche `VIDEO_INGEST_ADMIN_TOKEN`.
 3. Se hai proxy, imposta `YTDLP_PROXY_LIST` (preferito) oppure `YTDLP_PROXY`. Per traffico pubblico intenso usa proxy residenziali a rotazione nella stessa variabile.
 4. Lascia `YTDLP_COOKIES_B64` vuoto per i video pubblici. Aggiungilo solo se servono video con limiti di età.
 5. Attendi che il deploy sia **Live**, verifica `GET /healthz` e `GET /status` con il Bearer token. In `/status` deve comparire `potProvider.reachable: true`.

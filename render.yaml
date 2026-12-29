@@ -11,6 +11,8 @@ services:
     envVars:
       - key: VIDEO_INGEST_TOKEN
         sync: false
+      - key: VIDEO_INGEST_ADMIN_TOKEN
+        sync: false
       - key: MAX_VIDEO_MB
         value: "250"
       - key: YTDLP_PROXY_LIST
