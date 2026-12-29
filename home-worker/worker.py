@@ -140,9 +140,7 @@ def download_youtube(url: str, dest_dir: str) -> tuple[str, str, Optional[float]
 
     ffmpeg_dir = str(Path(ffmpeg).parent)
     out_tmpl = os.path.join(dest_dir, "video.%(ext)s")
-    extractor_args: dict[str, Any] = {
-        "youtube": {"player_client": ["web", "tv", "web_safari"]},
-    }
+    extractor_args: dict[str, Any] = {"youtube": {}}
     try:
         ping = requests.get("http://127.0.0.1:4416/ping", timeout=1)
         if ping.status_code == 200:
@@ -151,7 +149,7 @@ def download_youtube(url: str, dest_dir: str) -> tuple[str, str, Optional[float]
         else:
             log.info("PO token provider locale non attivo")
     except Exception:
-        log.info("PO token provider locale non attivo; si usano i client web/tv/web_safari")
+        log.info("PO token provider locale non attivo; si usano i client predefiniti di yt-dlp")
     ydl_opts: dict[str, Any] = {
         "format": (
             "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
@@ -174,8 +172,16 @@ def download_youtube(url: str, dest_dir: str) -> tuple[str, str, Optional[float]
         "extractor_args": extractor_args,
     }
     log.info("Download yt-dlp ffmpeg=%s deno=%s url=%s", ffmpeg, deno, url)
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as exc:
+        log.warning("Estrazione con i client predefiniti fallita (%s); riprovo con web/tv/web_safari", exc)
+        fallback_args = dict(extractor_args)
+        fallback_args["youtube"] = {"player_client": ["web", "tv", "web_safari"]}
+        ydl_opts["extractor_args"] = fallback_args
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
     if not info:
         raise RuntimeError("yt-dlp non ha restituito metadati")
 
