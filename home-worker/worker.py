@@ -14,8 +14,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urljoin
+from typing import Any, Optional
+from urllib.parse import quote, urljoin
 
 import requests
 
@@ -26,7 +26,7 @@ LOG_PATH = Path(os.environ.get("WORKER_LOG", str(ROOT / "worker.log")))
 def load_env(path: Path) -> None:
     if not path.is_file():
         return
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -54,26 +54,45 @@ logging.basicConfig(
 log = logging.getLogger("clipforge-worker")
 
 
+def _winget_links() -> Path:
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local) / "Microsoft" / "WinGet" / "Links"
+
+
+def resolve_tool(env_key: str, exe_name: str) -> Optional[str]:
+    configured = os.environ.get(env_key, "").strip().strip('"')
+    if configured and Path(configured).is_file():
+        return str(Path(configured))
+    found = shutil.which(exe_name)
+    if found:
+        return found
+    candidate = _winget_links() / exe_name
+    if candidate.is_file():
+        return str(candidate)
+    if os.name == "nt" and not exe_name.lower().endswith(".exe"):
+        candidate_exe = _winget_links() / f"{exe_name}.exe"
+        if candidate_exe.is_file():
+            return str(candidate_exe)
+    return None
+
+
+def tool_env() -> dict[str, str]:
+    env = os.environ.copy()
+    extras = []
+    for key, name in (("FFMPEG_PATH", "ffmpeg"), ("DENO_PATH", "deno"), ("FFPROBE_PATH", "ffprobe")):
+        path = resolve_tool(key, name)
+        if path:
+            extras.append(str(Path(path).parent))
+    winget = _winget_links()
+    if winget.is_dir():
+        extras.append(str(winget))
+    if extras:
+        env["PATH"] = os.pathsep.join(extras + [env.get("PATH", "")])
+    return env
+
+
 def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {WORKER_TOKEN}"}
-
-
-def request_with_retry(method: str, url: str, **kwargs) -> requests.Response:
-    delay = 2.0
-    last_exc: Optional[Exception] = None
-    for attempt in range(6):
-        try:
-            resp = requests.request(method, url, timeout=kwargs.pop("timeout", POLL_TIMEOUT), **kwargs)
-            if resp.status_code >= 500:
-                raise requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
-            return resp
-        except (requests.RequestException, OSError) as exc:
-            last_exc = exc
-            log.warning("Rete: %s %s tentativo %s fallito: %s", method, url, attempt + 1, exc)
-            time.sleep(delay)
-            delay = min(delay * 2, 30)
-            kwargs.setdefault("headers", auth_headers())
-    raise RuntimeError(f"Richiesta fallita dopo i retry: {last_exc}")
 
 
 def next_job() -> Optional[dict]:
@@ -90,6 +109,17 @@ def next_job() -> Optional[dict]:
     return data
 
 
+def _pick_downloaded_file(dest_dir: str) -> str:
+    candidates = [
+        os.path.join(dest_dir, name)
+        for name in os.listdir(dest_dir)
+        if name.startswith("video.") and not name.endswith(".part") and not name.endswith(".ytdl")
+    ]
+    if not candidates:
+        raise RuntimeError("yt-dlp non ha prodotto un file")
+    return max(candidates, key=os.path.getsize)
+
+
 def download_youtube(url: str, dest_dir: str) -> tuple[str, str, Optional[float]]:
     if MOCK_FILE:
         src = Path(MOCK_FILE)
@@ -97,73 +127,114 @@ def download_youtube(url: str, dest_dir: str) -> tuple[str, str, Optional[float]
             raise RuntimeError(f"WORKER_MOCK_FILE non trovato: {src}")
         dest = os.path.join(dest_dir, "video.mp4")
         shutil.copyfile(src, dest)
-        return dest, src.stem, None
+        return dest, "Mock Title", 2.0
 
+    import yt_dlp
+
+    ffmpeg = resolve_tool("FFMPEG_PATH", "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    deno = resolve_tool("DENO_PATH", "deno.exe" if os.name == "nt" else "deno")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg non trovato. Riesegui update.ps1 oppure install.ps1.")
+    if not deno:
+        raise RuntimeError("deno non trovato. Serve per risolvere le challenge JS di YouTube.")
+
+    ffmpeg_dir = str(Path(ffmpeg).parent)
     out_tmpl = os.path.join(dest_dir, "video.%(ext)s")
-    cmd = [
-        sys.executable,
-        "-m",
-        "yt_dlp",
-        "--no-playlist",
-        "--newline",
-        "-f",
-        "best[height<=720][ext=mp4]/best[height<=720]/bestvideo[height<=720]+bestaudio/best",
-        "--merge-output-format",
-        "mp4",
-        "--concurrent-fragments",
-        "6",
-        "--retries",
-        "3",
-        "--fragment-retries",
-        "8",
-        "--socket-timeout",
-        "20",
-        "-o",
-        out_tmpl,
-        url,
-    ]
-    deno = shutil.which("deno")
-    if deno:
-        cmd[3:3] = ["--js-runtimes", f"deno:{deno}"]
-    log.info("Download yt-dlp: %s", url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "yt-dlp failed")[-500:]
-        raise RuntimeError(err)
-    candidates = [
-        os.path.join(dest_dir, name)
-        for name in os.listdir(dest_dir)
-        if name.startswith("video.") and not name.endswith(".part")
-    ]
-    if not candidates:
-        raise RuntimeError("yt-dlp non ha prodotto un file")
-    path = max(candidates, key=os.path.getsize)
-    title = Path(path).stem
-    duration = None
+    extractor_args: dict[str, Any] = {
+        "youtube": {"player_client": ["web", "tv", "web_safari"]},
+    }
+    try:
+        ping = requests.get("http://127.0.0.1:4416/ping", timeout=1)
+        if ping.status_code == 200:
+            extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
+            log.info("PO token provider locale raggiungibile")
+        else:
+            log.info("PO token provider locale non attivo")
+    except Exception:
+        log.info("PO token provider locale non attivo; si usano i client web/tv/web_safari")
+    ydl_opts: dict[str, Any] = {
+        "format": (
+            "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            "bestvideo[height<=720]+bestaudio/"
+            "best[height<=720][ext=mp4]/"
+            "best[height<=720]/"
+            "best"
+        ),
+        "merge_output_format": "mp4",
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": False,
+        "ffmpeg_location": ffmpeg_dir,
+        "concurrent_fragment_downloads": 6,
+        "retries": 3,
+        "fragment_retries": 8,
+        "socket_timeout": 20,
+        "js_runtimes": {"deno": {"path": deno}},
+        "extractor_args": extractor_args,
+    }
+    log.info("Download yt-dlp ffmpeg=%s deno=%s url=%s", ffmpeg, deno, url)
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    if not info:
+        raise RuntimeError("yt-dlp non ha restituito metadati")
+
+    path = _pick_downloaded_file(dest_dir)
+    title = str(info.get("title") or Path(path).stem)
+    duration = float(info["duration"]) if info.get("duration") else None
+    requested = info.get("requested_formats") or [info]
+    parts = []
+    for fmt in requested:
+        parts.append(
+            "{id} {w}x{h} {vcodec}/{acodec}".format(
+                id=fmt.get("format_id"),
+                w=fmt.get("width") or "?",
+                h=fmt.get("height") or info.get("height") or "?",
+                vcodec=fmt.get("vcodec"),
+                acodec=fmt.get("acodec"),
+            )
+        )
+    log.info(
+        "Formato scelto: %s | file=%sx%s | titolo=%s | durata=%s",
+        " + ".join(parts),
+        info.get("width") or "?",
+        info.get("height") or "?",
+        title,
+        duration,
+    )
     return path, title, duration
 
 
-def probe_title_duration(path: str) -> tuple[Optional[str], Optional[float]]:
-    ffprobe = shutil.which("ffprobe")
+def probe_duration(path: str) -> Optional[float]:
+    ffprobe = resolve_tool("FFPROBE_PATH", "ffprobe.exe" if os.name == "nt" else "ffprobe")
     if not ffprobe:
-        return None, None
+        ffmpeg = resolve_tool("FFMPEG_PATH", "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        if ffmpeg:
+            sibling = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if sibling.is_file():
+                ffprobe = str(sibling)
+    if not ffprobe:
+        return None
     try:
         proc = subprocess.run(
             [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
             capture_output=True,
             text=True,
             timeout=30,
+            env=tool_env(),
         )
-        duration = float(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
+        if proc.returncode == 0 and proc.stdout.strip():
+            return float(proc.stdout.strip())
     except Exception:
-        duration = None
-    return None, duration
+        return None
+    return None
 
 
 def upload(job_id: str, path: str, title: str, duration: Optional[float]) -> None:
     url = urljoin(SERVER_URL + "/", f"worker/upload/{job_id}")
     headers = auth_headers()
-    headers["X-Video-Title"] = title[:180]
+    headers["X-Video-Title"] = quote(title[:180], safe="")
+    headers["X-Video-Title-Encoding"] = "percent"
     if duration is not None:
         headers["X-Video-Duration"] = str(duration)
     headers["Content-Type"] = "application/octet-stream"
@@ -192,9 +263,12 @@ def handle_job(job: dict) -> None:
     tmpdir = tempfile.mkdtemp(prefix="clipforge-home-")
     try:
         path, title, duration = download_youtube(url, tmpdir)
-        probed_title, probed_duration = probe_title_duration(path)
-        upload(job_id, path, title or probed_title or "video", duration or probed_duration)
-        log.info("Job %s completato (%s byte)", job_id, os.path.getsize(path))
+        if duration is None:
+            duration = probe_duration(path)
+        if not title:
+            raise RuntimeError("Titolo YouTube mancante")
+        upload(job_id, path, title, duration)
+        log.info("Job %s completato (%s byte) titolo=%s durata=%s", job_id, os.path.getsize(path), title, duration)
     except Exception as exc:
         log.exception("Job %s fallito: %s", job_id, exc)
         fail_job(job_id, "worker_failed", str(exc))
@@ -204,9 +278,15 @@ def handle_job(job: dict) -> None:
 
 def main() -> int:
     if not WORKER_TOKEN:
-        log.error("WORKER_TOKEN mancante. Impostalo in home-worker/.env")
+        log.error("WORKER_TOKEN mancante. Impostalo in .env")
         return 2
-    log.info("Worker avviato verso %s", SERVER_URL)
+    os.environ.update({k: v for k, v in tool_env().items() if k == "PATH"})
+    log.info(
+        "Worker avviato verso %s ffmpeg=%s deno=%s",
+        SERVER_URL,
+        resolve_tool("FFMPEG_PATH", "ffmpeg.exe" if os.name == "nt" else "ffmpeg"),
+        resolve_tool("DENO_PATH", "deno.exe" if os.name == "nt" else "deno"),
+    )
     backoff = 2.0
     while True:
         try:

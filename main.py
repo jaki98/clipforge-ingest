@@ -28,7 +28,7 @@ import tempfile
 import time
 import uuid
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 from fastapi import FastAPI, Request
@@ -508,6 +508,8 @@ async def ingest(request: Request):
                 cached_name, container, filename, duration = worker_result
                 path = os.path.join(CACHE_DIR, cached_name)
                 tmpdir = ""
+                if not filename:
+                    filename = f"video.{container}"
             else:
                 remaining = None
                 if is_youtube(url):
@@ -602,6 +604,8 @@ async def _save_worker_upload(request: Request, dest: str) -> tuple[Optional[str
         )
     content_type = (request.headers.get("content-type") or "").lower()
     title = request.headers.get("x-video-title")
+    if title and (request.headers.get("x-video-title-encoding") or "").lower() == "percent":
+        title = unquote(title)
     duration_raw = request.headers.get("x-video-duration")
     if content_type.startswith("multipart/form-data"):
         form = await request.form()

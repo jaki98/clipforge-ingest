@@ -84,10 +84,26 @@ $req = Join-Path $PSScriptRoot "requirements.txt"
 & $venvPython -m pip install -r $req
 
 Copy-Item -Force (Join-Path $PSScriptRoot "worker.py") (Join-Path $InstallRoot "worker.py")
+Refresh-Path
+function Resolve-ToolPath($Name) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    $link = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\$Name.exe"
+    if (Test-Path $link) { return $link }
+    return ""
+}
+$ffmpegPath = Resolve-ToolPath "ffmpeg"
+$ffprobePath = Resolve-ToolPath "ffprobe"
+$denoPath = Resolve-ToolPath "deno"
+if (-not $ffmpegPath) { throw "ffmpeg non trovato dopo l'installazione." }
+if (-not $denoPath) { throw "deno non trovato dopo l'installazione." }
 $envFile = Join-Path $InstallRoot ".env"
 @"
 SERVER_URL=$ServerUrl
 WORKER_TOKEN=$WorkerToken
+FFMPEG_PATH=$ffmpegPath
+FFPROBE_PATH=$ffprobePath
+DENO_PATH=$denoPath
 "@ | Set-Content -Encoding UTF8 -Path $envFile
 
 $runner = Join-Path $InstallRoot "run-worker.cmd"

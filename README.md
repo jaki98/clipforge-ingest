@@ -136,7 +136,13 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 Quando il worker è online (`GET /status` → `worker.online: true`), `POST /ingest` su un link YouTube affida il job al PC di casa e attende il file. Se il worker non risponde, fallisce o scade `WORKER_JOB_TIMEOUT_SEC`, il server riprova con yt-dlp su Render entro `YOUTUBE_TIMEOUT_SEC`. La risposta all'app resta `{downloadUrl, title, durationSec}` con link firmato da `VIDEO_INGEST_TOKEN`.
 
-Il worker scarica al massimo 720p, un job alla volta, e scrive il log in `%LOCALAPPDATA%\ClipForgeWorker\worker.log`.
+Il worker scarica al massimo 720p (video+audio uniti in MP4), un job alla volta, e scrive il log in `%LOCALAPPDATA%\ClipForgeWorker\worker.log`. Dopo un aggiornamento del codice, senza reinserire il token:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\update.ps1
+```
+
+`update.ps1` sostituisce `worker.py`, riscrive i percorsi assoluti di ffmpeg e Deno in `.env` e riavvia l'attività pianificata.
 
 ## Collegamento con ClipForge AI
 
