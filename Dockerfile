@@ -21,7 +21,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     QJS_PATH=/usr/bin/qjs \
     BGUTIL_POT_V8_FLAGS=--max-old-space-size=80
 
-# Deno: server POT bgutil. QuickJS: solver JS più leggero su 512 MB.
+# Deno: server POT bgutil e solver JS. QuickJS resta installato come fallback.
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 COPY --from=pot-provider /app /opt/bgutil-pot
 

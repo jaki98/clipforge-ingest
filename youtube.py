@@ -24,12 +24,17 @@ from urllib.parse import quote, urlparse
 
 import httpx
 import yt_dlp
+from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
 
 from errors import IngestError
 
+# yt-dlp disabilita questa cache perché i player preprocessati sono grandi;
+# su Render evita di riparsare base.js a ogni richiesta.
+EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+
 log = logging.getLogger("clipforge-ingest")
 
-YOUTUBE_TOTAL_TIMEOUT_SEC = float(os.environ.get("YOUTUBE_TIMEOUT_SEC", "150"))
+YOUTUBE_TOTAL_TIMEOUT_SEC = float(os.environ.get("YOUTUBE_TIMEOUT_SEC", "270"))
 POT_BASE_URL = os.environ.get("BGUTIL_POT_BASE_URL", "http://127.0.0.1:4416").rstrip("/")
 PROXY_COOLDOWN_SEC = float(os.environ.get("YTDLP_PROXY_COOLDOWN_SEC", "45"))
 DENO_PATH = os.environ.get("DENO_PATH", "/usr/local/bin/deno")
@@ -50,7 +55,7 @@ def _pot_pid() -> Optional[int]:
 
 
 def pause_pot_for_solver() -> None:
-    """Il solver QuickJS e il server POT insieme superano i 512 MB: ferma il POT solo durante il solve."""
+    """Il solver Deno e il server POT insieme superano i 512 MB: ferma il POT solo durante il solve."""
     with _pot_pause_lock:
         try:
             open("/tmp/bgutil-pot.pause", "w", encoding="utf-8").close()
@@ -397,24 +402,30 @@ def _ordered_proxies() -> list[Optional[str]]:
     return [*ready, *cooling, None]
 
 
-def _client_profiles() -> list[tuple[str, Optional[dict], bool]]:
+def _primary_profiles() -> list[tuple[str, Optional[dict], bool]]:
+    profiles = [("web_embedded", {"youtube": {"player_client": ["web_embedded"]}}, False)]
+    if cookies_usable():
+        profiles.append(("web_embedded+cookies", {"youtube": {"player_client": ["web_embedded"]}}, True))
+    return profiles
+
+
+def _fallback_profiles() -> list[tuple[str, Optional[dict], bool]]:
     cookieless = [
-        ("web_embedded", {"youtube": {"player_client": ["web_embedded"]}}, False),
         ("tv", {"youtube": {"player_client": ["tv"]}}, False),
         ("mweb", {"youtube": {"player_client": ["mweb"]}}, False),
         ("web_safari", {"youtube": {"player_client": ["web_safari"]}}, False),
         ("android_vr", {"youtube": {"player_client": ["android_vr"]}}, False),
         ("default", None, False),
     ]
-    with_cookies = [
-        ("web_embedded+cookies", {"youtube": {"player_client": ["web_embedded"]}}, True),
+    if not cookies_usable():
+        return cookieless
+    return cookieless + [
         ("tv+cookies", {"youtube": {"player_client": ["tv"]}}, True),
         ("mweb+cookies", {"youtube": {"player_client": ["mweb"]}}, True),
         ("web_safari+cookies", {"youtube": {"player_client": ["web_safari"]}}, True),
         ("android_vr+cookies", {"youtube": {"player_client": ["android_vr"]}}, True),
         ("default+cookies", None, True),
     ]
-    return cookieless + with_cookies
 
 
 def _remaining(deadline: float) -> float:
@@ -425,7 +436,7 @@ def _ensure_time(deadline: float) -> None:
     if _remaining(deadline) <= 1:
         raise IngestError(
             504,
-            "Timeout: il download da YouTube ha superato il tempo massimo di 150 secondi.",
+            f"Timeout: il download da YouTube ha superato il tempo massimo di {int(YOUTUBE_TOTAL_TIMEOUT_SEC)} secondi.",
             "timeout",
         )
 
@@ -435,7 +446,7 @@ def _progress_hook(deadline: float):
         if time.monotonic() >= deadline:
             raise IngestError(
                 504,
-                "Timeout: il download da YouTube ha superato il tempo massimo di 150 secondi.",
+                f"Timeout: il download da YouTube ha superato il tempo massimo di {int(YOUTUBE_TOTAL_TIMEOUT_SEC)} secondi.",
                 "timeout",
             )
 
@@ -455,7 +466,14 @@ def _base_ydl_opts(
     remaining = max(5.0, _remaining(deadline))
     logger = _RedactingLogger()
     opts: dict[str, Any] = {
-        "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[height<=1080]/best",
+        "format": (
+            "best[height<=720][protocol=https]/"
+            "best[height<=720][protocol^=http]/"
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720]+bestaudio/"
+            "best[height<=720]/"
+            "best"
+        ),
         "merge_output_format": "mp4",
         "outtmpl": out_template,
         "noplaylist": True,
@@ -463,11 +481,12 @@ def _base_ydl_opts(
         "no_warnings": False,
         "verbose": True,
         "max_filesize": limit,
-        "socket_timeout": min(30, remaining),
+        "socket_timeout": min(20, remaining),
         "source_address": "0.0.0.0",
-        "retries": 2,
-        "fragment_retries": 2,
-        "js_runtimes": {"quickjs": {"path": QJS_PATH}},
+        "retries": 3,
+        "fragment_retries": 8,
+        "concurrent_fragment_downloads": 6,
+        "js_runtimes": {"deno": {"path": DENO_PATH}},
         "cachedir": YTDLP_CACHE_DIR,
         "remote_components": {"ejs:github"},
         "logger": logger,
@@ -508,7 +527,7 @@ def _raise_final(last_kind: str, last_err: str) -> None:
     if last_kind == "timeout":
         raise IngestError(
             504,
-            "Timeout: il download da YouTube ha superato il tempo massimo di 150 secondi.",
+            f"Timeout: il download da YouTube ha superato il tempo massimo di {int(YOUTUBE_TOTAL_TIMEOUT_SEC)} secondi.",
             "timeout",
         )
     if last_kind == "video_unavailable":
@@ -556,10 +575,10 @@ def download_youtube_sync(
     out_template = os.path.join(tmpdir, "video.%(ext)s")
 
     try:
-        for proxy in _ordered_proxies():
-            _ensure_time(deadline)
+        def _attempt(proxy: Optional[str], profiles: list[tuple[str, Optional[dict], bool]]) -> bool:
+            nonlocal info, last_err, last_kind
             saw_bot_check = False
-            for profile_name, extractor_args, use_cookies in _client_profiles():
+            for profile_name, extractor_args, use_cookies in profiles:
                 _ensure_time(deadline)
                 if use_cookies and not cookies_usable():
                     continue
@@ -594,7 +613,7 @@ def download_youtube_sync(
                             )
                     ensure_pot_running()
                     gc.collect()
-                    break
+                    return True
                 except IngestError:
                     ensure_pot_running()
                     gc.collect()
@@ -627,15 +646,32 @@ def download_youtube_sync(
                             f"Il video supera la dimensione massima di {max_bytes // (1024 * 1024)} MB.",
                             "too_large",
                         )
+                    if last_kind == "youtube_bot_check":
+                        # Bot-check is IP-level: skip remaining profiles on this proxy.
+                        saw_bot_check = True
+                        break
                     if last_kind == "age_restricted" and not cookies_usable():
                         continue
-                    if last_kind == "youtube_bot_check":
-                        saw_bot_check = True
                     continue
-            if info is not None:
-                break
             if saw_bot_check:
                 _mark_proxy_failed(proxy)
+            return False
+
+        proxies = _ordered_proxies()
+        for proxy in proxies:
+            _ensure_time(deadline)
+            if _attempt(proxy, _primary_profiles()):
+                break
+        if info is None:
+            now = time.time()
+            with _proxy_lock:
+                cooling = {p for p, until in _proxy_cooldown_until.items() if until > now}
+            for proxy in proxies:
+                if proxy in cooling:
+                    continue
+                _ensure_time(deadline)
+                if _attempt(proxy, _fallback_profiles()):
+                    break
 
         if info is None:
             _raise_final(last_kind, last_err)

@@ -12,7 +12,7 @@ Riceve un link, scarica il video da una sorgente **autorizzata**, lo valida e lo
 | Link condiviso di Dropbox | Sì |
 | Link YouTube | Sì, tramite yt-dlp, con conferma diritti e `VIDEO_INGEST_TOKEN` |
 
-I download YouTube **non dipendono da un export cookie del browser**. Il container avvia il provider PO token [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) su `127.0.0.1:4416` e yt-dlp ottiene i token in automatico. I challenge JS sono risolti con QuickJS, più leggero di Deno sui 512 MB del piano Free; durante lo solve il server POT viene fermato e riavviato. I cookie restano opzionali, per video con limiti di età o accesso da account.
+I download YouTube **non dipendono da un export cookie del browser**. Il container avvia il provider PO token [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider) su `127.0.0.1:4416` e yt-dlp ottiene i token in automatico. I challenge JS sono risolti con Deno (più veloce di QuickJS); durante lo solve il server POT viene fermato e riavviato per restare nei 512 MB. Il player preprocessato viene messo in cache su disco. I cookie restano opzionali, per video con limiti di età o accesso da account.
 
 ## Contratto
 
@@ -60,16 +60,17 @@ Per YouTube e per gli URL risolti con yt-dlp, `downloadUrl` punta a `GET /cached
 | 415 | `unsupported_media` | Il contenuto non è MP4, MOV o WebM |
 | 422 | `video_unavailable`, `age_restricted`, `not_public`, `not_found`, `ytdlp_failed` | Video YouTube non disponibile, file non pubblico, download fallito |
 | 429 | `youtube_bot_check` | YouTube chiede di confermare che non sei un bot, oppure 403/429 dopo tutti i proxy |
-| 502 / 504 | `upstream_error`, `timeout` | Errore remoto o timeout (YouTube: massimo 150 secondi) |
+| 502 / 504 | `upstream_error`, `timeout` | Errore remoto o timeout (YouTube: massimo `YOUTUBE_TIMEOUT_SEC`, default 270) |
 | 503 | `token_not_configured` | `VIDEO_INGEST_TOKEN` non impostato |
 
 ## Download YouTube
 
 Ordine per ogni richiesta:
 
-1. Profili **senza cookie**: `web_embedded`, poi `tv`, `mweb`, `web_safari`, poi i client predefiniti di yt-dlp.
-2. Profili **con cookie**, solo se `YTDLP_COOKIES_B64` è presente e non risulta scaduto.
-3. Per ogni tentativo si usano i proxy di `YTDLP_PROXY_LIST` / `YTDLP_PROXY` in ordine casuale. In caso di bot-check, 403 o 429 il proxy va in cooldown breve e si passa al successivo. Il collegamento **diretto** è sempre l'ultimo.
+1. Su ogni proxy si prova prima solo `web_embedded` (e `web_embedded` con cookie se i cookie sono validi).
+2. Se un profilo riceve bot-check, 403 o 429, gli altri profili su quel proxy vengono saltati: il blocco è a livello IP. Il proxy va in cooldown breve e si passa al successivo. Il collegamento **diretto** è sempre l'ultimo.
+3. Solo se nessun proxy riesce con `web_embedded`, si ritentano gli altri client come ultima risorsa.
+4. Il formato è limitato a 720p: prima HTTPS/progressivo, poi HLS. I frammenti HLS si scaricano in parallelo.
 4. Le estrazioni YouTube sono serializzate (1, massimo 2 in parallelo). Drive, Dropbox e URL diretti non usano questo limite.
 
 Se yt-dlp segnala che i cookie non sono più validi, il servizio scrive un solo WARNING, espone `cookieState: expired-detected` su `/status` e salta i profili con cookie per tutta la vita del processo.
@@ -95,7 +96,7 @@ Il provider PO token **aiuta** i client YouTube, ma non garantisce da solo il su
 | `MAX_VIDEO_MB` | No | Dimensione massima del video in MB (default 250) |
 | `MAX_DURATION_SEC` | No | Durata massima in secondi (default 3600) |
 | `DOWNLOAD_TIMEOUT_SEC` | No | Timeout download HTTP non-YouTube (default 240) |
-| `YOUTUBE_TIMEOUT_SEC` | No | Tempo massimo metadata+download YouTube (default 150) |
+| `YOUTUBE_TIMEOUT_SEC` | No | Tempo massimo metadata+download YouTube (default 270) |
 | `YTDLP_MAX_CONCURRENT` | No | Ignorato: le estrazioni YouTube restano serializzate a 1 per non superare 512 MB |
 | `YTDLP_PROXY` | No | Un solo proxy, compatibilità con la configurazione precedente |
 | `YTDLP_PROXY_LIST` | No | Pool di proxy: URL oppure righe Webshare `ip:port:user:pass`, separati da newline, virgola o spazio |
